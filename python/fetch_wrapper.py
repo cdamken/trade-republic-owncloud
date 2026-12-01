@@ -425,6 +425,22 @@ def get_authenticated_client(tr, phone: str, pin: str, data_dir: Path,
             sys.exit(20)
         if alive:
             return client
+        # Ping failed: the ~5-min REST session (tr_session JWT) is stale. But
+        # the refresh-token chain (tr_refresh, ~24h) may still be good, so try
+        # the silent pytr-style refresh BEFORE asking the user for a fresh push
+        # approval. This is the same trick tr-api's own session_keepalive uses;
+        # calling it on-demand here keeps "Update Now" click-fresh for ~24h per
+        # approval instead of dying every ~5 min. It operates on the per-user
+        # Profile (loads + persists that profile's cookies), so it stays
+        # multi-user safe — no shared session, no daemon.
+        try:
+            refresh = tr["auth"].refresh_session(prof)
+        except Exception as e:  # network/WAF hiccup → fall through to push login
+            sys.stderr.write(f"Silent session refresh errored: {e}\n")
+            refresh = None
+        if refresh is not None and getattr(refresh, "ok", False):
+            sys.stderr.write("Session refreshed silently (no approval needed).\n")
+            return TrClient(prof)  # reload with the rotated cookies on disk
     except tr["MissingSessionCookies"]:
         pass  # fall through to v2 login
 

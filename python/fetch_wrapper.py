@@ -439,8 +439,30 @@ def get_authenticated_client(tr, phone: str, pin: str, data_dir: Path,
             sys.stderr.write(f"Silent session refresh errored: {e}\n")
             refresh = None
         if refresh is not None and getattr(refresh, "ok", False):
-            sys.stderr.write("Session refreshed silently (no approval needed).\n")
-            return TrClient(prof)  # reload with the rotated cookies on disk
+            # refresh_session says the cookies rotated, but confirm the session
+            # is actually usable with a re-ping before trusting it: if ping had
+            # failed for some other reason and the refresh endpoint still 200s,
+            # a false-positive here would surface as a mid-download error
+            # instead of the normal "approve the push" prompt.
+            client = TrClient(prof)  # reload with the rotated cookies on disk
+            try:
+                if tr["account"].ping(client):
+                    sys.stderr.write("Session refreshed silently (no approval needed).\n")
+                    return client
+            except tr["TrApiError"] as e:
+                sys.stderr.write(f"Ping after silent refresh errored: {e}\n")
+            sys.stderr.write(
+                "Silent refresh reported ok but the session is still not live; "
+                "falling back to push approval.\n"
+            )
+        elif refresh is not None:
+            # ok=False: log the status code so a 401 (the refresh-token chain
+            # itself expired) is distinguishable in the log from a WAF/network
+            # reject. The .error text is already redacted by the library.
+            sys.stderr.write(
+                "Silent session refresh rejected "
+                f"(status {getattr(refresh, 'status_code', '?')}); approval required.\n"
+            )
     except tr["MissingSessionCookies"]:
         pass  # fall through to v2 login
 

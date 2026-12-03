@@ -13,6 +13,7 @@ use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\ContentSecurityPolicy;
 use OCP\AppFramework\Http\RedirectResponse;
 use OCP\AppFramework\Http\TemplateResponse;
+use OCP\App\IAppManager;
 use OCP\IRequest;
 use OCP\IURLGenerator;
 use OCP\IUserSession;
@@ -21,16 +22,37 @@ class PageController extends Controller {
 
 	private $urlGenerator;
 	private $userSession;
+	private $appManager;
 
 	public function __construct(
 		string $appName,
 		IRequest $request,
 		IURLGenerator $urlGenerator,
-		IUserSession $userSession
+		IUserSession $userSession,
+		IAppManager $appManager
 	) {
 		parent::__construct($appName, $request);
 		$this->urlGenerator = $urlGenerator;
 		$this->userSession = $userSession;
+		$this->appManager = $appManager;
+	}
+
+	/**
+	 * Cross-link to the companion "TR Trading" write app (tr_trade), but only
+	 * when it is actually installed and enabled for this user. Returns null
+	 * otherwise so the top-bar renders no dead link. linkToRoute is safe here
+	 * because an enabled app always has its routes loaded.
+	 */
+	private function trTradeLink(): ?string {
+		$user = $this->userSession->getUser();
+		if ($user === null || !$this->appManager->isEnabledForUser('tr_trade', $user)) {
+			return null;
+		}
+		try {
+			return $this->urlGenerator->linkToRoute('tr_trade.page.index');
+		} catch (\Throwable $e) {
+			return null;
+		}
 	}
 
 	/**
@@ -168,6 +190,9 @@ class PageController extends Controller {
 				'docsFolder'   => $this->urlGenerator->linkToRoute('trade_republic.api.getDocsFolder'),
 				'exportCsv'    => $this->urlGenerator->linkToRoute('trade_republic.api.exportCsv', ['kind' => '__KIND__']),
 			],
+			// Return link to the companion write app "TR Trading" (tr_trade).
+			// null when that app is not enabled — the top-bar then shows no link.
+			'trTradeLink' => $this->trTradeLink(),
 		];
 
 		$response = new TemplateResponse($this->appName, $template, $params);

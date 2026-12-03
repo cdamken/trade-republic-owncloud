@@ -30,6 +30,9 @@
 $activeNav  = isset($activeNav)  ? $activeNav  : '';
 $logoEmoji  = isset($logoEmoji)  ? $logoEmoji  : '📊';
 $docsButton = isset($docsButton) ? $docsButton : 'link';
+// Return link to the companion write app "TR Trading" (tr_trade). Set by
+// PageController to null when that app is not enabled → no button is shown.
+$trTradeLink = isset($_['trTradeLink']) ? $_['trTradeLink'] : null;
 
 $navItems = [
   ['key' => 'portfolio', 'route' => 'index',     'label' => 'Portfolio'],
@@ -53,6 +56,13 @@ $navItems = [
     <?php endforeach; ?>
   </nav>
   <div class="actions">
+    <?php if ($trTradeLink !== null): ?>
+      <a class="ghost" href="<?php p($trTradeLink); ?>"
+         title="Open TR Trading — your deliberate buys protected by a rising trailing stop."
+         style="text-decoration:none; display:inline-block; padding:8px 16px;
+                background:transparent; color:var(--muted); border:1px solid var(--border);
+                border-radius:8px; font-size:13px; font-weight:600;">🎯 TR Trading</a>
+    <?php endif; ?>
     <?php if ($docsButton === 'real'): ?>
       <button id="docs-btn" class="ghost"
               title="Download every PDF TR has issued (trades, dividends, statements, tax). Files appear in your Files app under Trade_Republic_Docs/&lt;year&gt;/&lt;kind&gt;/.">

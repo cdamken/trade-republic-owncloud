@@ -289,9 +289,14 @@ async function refreshStalenessChip() {
       ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       : d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' +
         d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    chip.textContent = 'Updated ' + abs + ' · ' + s.label;
+    // Short label so the top-bar fits on one row (the nav was wrapping and
+    // pushing Settings to a second line). Exact time lives in the tooltip.
+    const mins = Math.floor((Date.now() - d.getTime()) / 60000);
+    const rel = mins < 1 ? 'just now' : mins < 60 ? mins + ' min ago'
+      : mins < 2880 ? Math.floor(mins / 60) + ' h ago' : Math.floor(mins / 1440) + ' d ago';
+    chip.textContent = 'Updated ' + rel;
     chip.className = 'staleness-chip show ' + s.severity;
-    chip.title = 'Snapshot fetched ' + ts;
+    chip.title = 'Updated ' + abs + ' · ' + s.label + ' (snapshot fetched ' + ts + ')';
   } catch (_) { /* keep prior state on error */ }
 }
 

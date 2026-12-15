@@ -553,6 +553,15 @@ class TrService extends BaseOwnCloudService {
 			'HOME' => $this->profileDir(),
 			'LANG' => 'C.UTF-8',
 		];
+		// `auth refresh` needs a WAF token, i.e. Playwright/Chromium. Chromium
+		// lives in the app folder (python/.playwright), not in the default
+		// ~/.cache/ms-playwright, so without this the refresh fails with
+		// "Executable doesn't exist" and every docs run ends in auth_required.
+		// Same variable runFetch() sets.
+		$browsersPath = $this->playwrightBrowsersPath();
+		if ($browsersPath !== '') {
+			$pingEnv['PLAYWRIGHT_BROWSERS_PATH'] = $browsersPath;
+		}
 		$lock = $this->acquireUpdateLock();
 		if ($lock === null) {
 			return [
@@ -614,6 +623,10 @@ class TrService extends BaseOwnCloudService {
 			'HOME' => $this->profileDir(),
 			'LANG' => 'C.UTF-8',
 		];
+		// The detached job may need a fresh WAF token too (see pre-auth above).
+		if ($browsersPath !== '') {
+			$env['PLAYWRIGHT_BROWSERS_PATH'] = $browsersPath;
+		}
 
 		if (!$this->launchDocsJob($cmd, $env)) {
 			return ['state' => 'error', 'message' => 'Could not launch the download process.'];

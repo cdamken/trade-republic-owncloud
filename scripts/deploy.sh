@@ -44,6 +44,12 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_ID="trade_republic"
 TR_API_REPO="${TR_API_REPO:-${HOME}/damkencloud/Claude/tr-api}"
+# Which COMMITTED tree of tr-api to ship (tag, branch or commit). The library is
+# exported with `git archive`, never copied from the working folder, so what
+# reaches the server is reproducible and never includes uncommitted edits.
+# Default HEAD = whatever is checked out in TR_API_REPO; pin a release with
+# e.g. TR_API_REF=v0.2.0 ./scripts/deploy.sh --lib --no-app
+TR_API_REF="${TR_API_REF:-HEAD}"
 LOCAL_OC_APPS="${LOCAL_OC_APPS:-${HOME}/damkencloud/oc_Apps/${APP_ID}}"
 
 # s6 = cloud.damken.com:2222 (the live server since 2026-11-13). snoopy5 is
@@ -78,6 +84,9 @@ Options:
   --app / --no-app         Deploy the app (default: yes)
   --lib / --no-lib         Vendor tr-api into python/lib-src + reinstall into
                            the app-internal venv (default: yes)
+                           Ships the committed tree of \$TR_API_REF (default
+                           HEAD of \$TR_API_REPO) via git archive; uncommitted
+                           edits are never shipped.
   --bump LEVEL             Bump <version> in appinfo/info.xml (patch|minor|major)
   --skip-verify            Skip the pre-deploy gates (debugging only)
   -h, --help               Show this help
@@ -109,6 +118,10 @@ die() { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 [[ -f "$SERVER_KEY" ]] || die "SSH key not found at $SERVER_KEY"
 if [[ $DO_LIB -eq 1 ]] && [[ ! -d "$TR_API_REPO" ]]; then
   die "tr-api repo not found at $TR_API_REPO (set TR_API_REPO env or use --no-lib)"
+fi
+if [[ $DO_LIB -eq 1 ]]; then
+  TR_API_COMMIT="$(git -C "$TR_API_REPO" rev-parse --verify --quiet "${TR_API_REF}^{commit}")" \
+    || die "tr-api ref '$TR_API_REF' not found in $TR_API_REPO (set TR_API_REF to a tag, branch or commit)"
 fi
 
 # ---------- step 0: pre-deploy gates ----------
@@ -194,7 +207,15 @@ fi
 # Scoped --delete on lib-src removes any stale/sensitive tree already on the
 # server. The excludes below mean only what `pip install` needs is shipped.
 if [[ $DO_LIB -eq 1 ]]; then
-  say "Vendoring tr-api → server ${SERVER_LIB_SRC} (scoped --delete, secrets excluded)"
+  # Export the committed tree of TR_API_REF to a temp dir and vendor THAT.
+  TR_API_EXPORT="$(mktemp -d "${TMPDIR:-/tmp}/tr-api-export.XXXXXX")"
+  trap 'rm -rf "$TR_API_EXPORT"' EXIT
+  git -C "$TR_API_REPO" archive "$TR_API_COMMIT" | tar -x -C "$TR_API_EXPORT"
+  printf '%s %s\n' "$TR_API_REF" "$TR_API_COMMIT" > "$TR_API_EXPORT/TR_API_REF"
+  if [[ -n "$(git -C "$TR_API_REPO" status --porcelain 2>/dev/null)" ]]; then
+    warn "tr-api working folder has uncommitted changes; they are NOT shipped (only $TR_API_REF = ${TR_API_COMMIT:0:9})"
+  fi
+  say "Vendoring tr-api $TR_API_REF (${TR_API_COMMIT:0:9}) → server ${SERVER_LIB_SRC} (scoped --delete, secrets excluded)"
   ssh "${SSH_OPTS[@]}" "$SERVER_HOST" "sudo mkdir -p ${SERVER_LIB_SRC}"
   LIB_CHOWN_FLAGS=()
   if ! rsync --version 2>&1 | grep -qi 'openrsync'; then
@@ -209,8 +230,8 @@ if [[ $DO_LIB -eq 1 ]]; then
         --exclude='discovery/' --exclude='.github/' \
         --exclude='tests/' --exclude='docs/' --exclude='examples/' \
         --exclude='*.har' --exclude='*.md' \
-        "$TR_API_REPO/" "${SERVER_HOST}:${SERVER_LIB_SRC}/"
-  ok "tr-api source vendored (no discovery/.github/*.har)"
+        "$TR_API_EXPORT/" "${SERVER_HOST}:${SERVER_LIB_SRC}/"
+  ok "tr-api $TR_API_REF (${TR_API_COMMIT:0:9}) vendored (no discovery/.github/*.har); recorded in lib-src/TR_API_REF"
 
   # Invoke pip as `python -m pip` (never .venv/bin/pip): the s6 oc_permits-script
   # strips +x from the pip script, so calling it directly fails with "Permission

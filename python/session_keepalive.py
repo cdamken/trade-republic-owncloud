@@ -106,10 +106,10 @@ def main() -> int:
     os.environ["HOME"] = str(profile_dir)
 
     try:
-        from tr_api import auth, profiles
-        from tr_api.auth import refresh_session, SESSION_REFRESH_INTERVAL_SEC
+        from tr_trade import auth, profiles
+        from tr_trade.auth import refresh_session, SESSION_REFRESH_INTERVAL_SEC
     except Exception as e:  # noqa: BLE001
-        sys.stderr.write(f"ERROR: cannot import tr_api ({e}). Is the venv built?\n")
+        sys.stderr.write(f"ERROR: cannot import tr_trade ({e}). Is the venv built?\n")
         return EXIT_NO_LIB
 
     interval = args.interval if args.interval > 0 else SESSION_REFRESH_INTERVAL_SEC

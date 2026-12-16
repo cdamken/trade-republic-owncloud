@@ -320,7 +320,7 @@ PENDING_LOGIN_TTL_SECONDS = 5 * 60
 # ---------------------------------------------------------------------------
 def _import_tr_api():
     try:
-        from tr_api import (
+        from tr_trade import (
             Profile,
             TrClient,
             account,
@@ -329,21 +329,21 @@ def _import_tr_api():
             profiles,
             transactions as tr_transactions,
         )
-        from tr_api.exceptions import (
+        from tr_trade.exceptions import (
             ApiError,
             MissingSessionCookies,
             ProfileNotFound,
             SessionExpired,
             TrApiError,
         )
-        from tr_api.auth import InvalidCredentials, LoginError, RateLimited
-        from tr_api import cookies as tr_cookies
+        from tr_trade.auth import InvalidCredentials, LoginError, RateLimited
+        from tr_trade import cookies as tr_cookies
     except ImportError as e:
         sys.stderr.write(
-            f"ERROR: tr-api is not installed in this Python ({sys.executable}).\n"
+            f"ERROR: tr-trade-api is not installed in this Python ({sys.executable}).\n"
             f"  {e}\n"
             f"Install it in the venv pointed at by trade_republic.python_bin:\n"
-            f"  pip install tr-api[browser]\n"
+            f"  pip install tr-trade-api\n"
         )
         sys.exit(30)
     return {
@@ -417,14 +417,14 @@ def get_authenticated_client(tr, phone: str, pin: str, data_dir: Path,
 
     # Try existing cookies — if a recent login is still good, we're done.
     try:
-        client = TrClient(prof)
+        client = TrClient.from_profile(prof)
         try:
             alive = tr["account"].ping(client)
         except tr["TrApiError"] as e:
             sys.stderr.write(f"Network/API error during session ping: {e}\n")
             sys.exit(20)
         if alive:
-            return client
+            return prof
         # Ping failed: the ~5-min REST session (tr_session JWT) is stale. But
         # the refresh-token chain (tr_refresh, ~24h) may still be good, so try
         # the silent pytr-style refresh BEFORE asking the user for a fresh push
@@ -444,11 +444,11 @@ def get_authenticated_client(tr, phone: str, pin: str, data_dir: Path,
             # failed for some other reason and the refresh endpoint still 200s,
             # a false-positive here would surface as a mid-download error
             # instead of the normal "approve the push" prompt.
-            client = TrClient(prof)  # reload with the rotated cookies on disk
+            client = TrClient.from_profile(prof)  # reload with the rotated cookies on disk
             try:
                 if tr["account"].ping(client):
                     sys.stderr.write("Session refreshed silently (no approval needed).\n")
-                    return client
+                    return prof
             except tr["TrApiError"] as e:
                 sys.stderr.write(f"Ping after silent refresh errored: {e}\n")
             sys.stderr.write(
@@ -595,20 +595,20 @@ def _complete_pending_or_die(tr, phone: str, pin: str, data_dir: Path, mfa_code:
 # ---------------------------------------------------------------------------
 # Portfolio: tr-api snapshot → dashboard portfolio.json schema
 # ---------------------------------------------------------------------------
-def fetch_portfolio(tr, client, data_dir: Path) -> dict[str, Any]:
+def fetch_portfolio(tr, prof, data_dir: Path) -> dict[str, Any]:
     try:
-        snap = tr["portfolio"].snapshot_full(client)
+        snap = tr["portfolio"].snapshot_full(prof)
         # Also pull the by-category view so we can tag each position with
         # the TR bucket it belongs to (stocksAndETFs / cryptos / bonds /
         # privateMarkets / others). This is what TR's mobile "Wealth"
         # screen uses to break down the depot into separate tiles.
-        from tr_api import accounts as tr_accounts
-        pairs = tr_accounts.account_pairs(client)
+        from tr_trade import accounts as tr_accounts
+        pairs = tr_accounts.account_pairs(prof)
         default_pair = pairs.default_pair()
         cat_snap: dict[str, Any] = {}
         if default_pair is not None:
             cat_snap = tr["portfolio"].compact_portfolio_by_type(
-                client, sec_acc_no=default_pair.securities_account_number
+                prof, sec_acc_no=default_pair.securities_account_number
             )
     except tr["SessionExpired"]:
         sys.stderr.write("Session expired during portfolio fetch.\n")
@@ -852,7 +852,7 @@ async def _paginate_topic_on_ws(ws, topic: str, *, cutoff=None, max_pages: int =
     return items
 
 
-def fetch_transactions(tr, client, data_dir: Path, force_full: bool) -> None:
+def fetch_transactions(tr, prof, data_dir: Path, force_full: bool) -> None:
     """Fetch BOTH timelineTransactions and timelineActivityLog on a SINGLE
     WebSocket connection (the pytr pattern).
 
@@ -862,10 +862,11 @@ def fetch_transactions(tr, client, data_dir: Path, force_full: bool) -> None:
     matching commit in Trade-Republic-Dashboard@3d93be5.
     """
     import asyncio
+    from tr_trade import cookies as _tr_cookies
     TrWebSocket = tr["protocol"].TrWebSocket if "protocol" in tr else None
     if TrWebSocket is None:
         # tr dict was assembled in _import_tr_api(); fall back to direct import
-        from tr_api.protocol import TrWebSocket  # type: ignore
+        from tr_trade.protocol import TrWebSocket  # type: ignore
 
     tx_csv = data_dir / "account_transactions.csv"
     last_update_file = data_dir / "last_update.date"
@@ -884,7 +885,7 @@ def fetch_transactions(tr, client, data_dir: Path, force_full: bool) -> None:
         cutoff = None
 
     async def _go():
-        async with TrWebSocket(client.session.cookies) as ws:
+        async with TrWebSocket(_tr_cookies.load_cookies(prof)) as ws:
             tx_items = await _paginate_topic_on_ws(ws, "timelineTransactions", cutoff=cutoff)
             print(
                 f"  timelineTransactions: {len(tx_items)} items"
@@ -1147,7 +1148,7 @@ def _sweep_stale_tmp(data_dir: Path, max_age_s: int = 3600) -> None:
 # ---------------------------------------------------------------------------
 # Analytics (computed inline — no separate script call)
 # ---------------------------------------------------------------------------
-def fetch_savings(client, data_dir: Path) -> None:
+def fetch_savings(prof, data_dir: Path) -> None:
     """Fetch the account's savings plans and write savings_plans.json.
 
     Read-only (one WebSocket). Non-fatal: a failure here must not abort the
@@ -1156,12 +1157,12 @@ def fetch_savings(client, data_dir: Path) -> None:
     and adds a small summary (count, per-interval, monthly-normalised total).
     """
     try:
-        from tr_api import savings_plans as sp
+        from tr_trade import savings_plans as sp
     except Exception as e:  # pragma: no cover
-        sys.stderr.write(f"savings: tr_api.savings_plans unavailable: {e}\n")
+        sys.stderr.write(f"savings: tr_trade.savings_plans unavailable: {e}\n")
         return
     try:
-        plans = sp.list_plans(client)
+        plans = sp.list_plans(prof)
     except Exception as e:
         sys.stderr.write(f"savings fetch failed (non-fatal): {type(e).__name__}: {e}\n")
         return
@@ -1623,11 +1624,11 @@ def main() -> None:
             sys.exit(11)
 
     tr = _import_tr_api()
-    client = get_authenticated_client(tr, phone, pin, data_dir, args.mfa_code,
+    prof = get_authenticated_client(tr, phone, pin, data_dir, args.mfa_code,
                                       approve_login=args.approve_login)
 
     print("Fetching portfolio snapshot...", flush=True)
-    shaped = fetch_portfolio(tr, client, data_dir)
+    shaped = fetch_portfolio(tr, prof, data_dir)
     _atomic_write_text(
         data_dir / "portfolio.json",
         json.dumps(shaped, indent=2, ensure_ascii=False),
@@ -1636,10 +1637,10 @@ def main() -> None:
           f"net value: €{shaped['summary']['total_netvalue']:,.2f}")
 
     print("Fetching transactions...", flush=True)
-    fetch_transactions(tr, client, data_dir, args.full)
+    fetch_transactions(tr, prof, data_dir, args.full)
 
     print("Fetching savings plans...", flush=True)
-    fetch_savings(client, data_dir)
+    fetch_savings(prof, data_dir)
 
     print("Computing analytics...", flush=True)
     compute_analytics(data_dir)

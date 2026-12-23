@@ -370,11 +370,32 @@ class TrService extends BaseOwnCloudService {
 		if ($override !== '') {
 			return $override;
 		}
-		$venvBin = realpath(__DIR__ . '/../../python/.venv/bin');
-		if ($venvBin !== false && is_executable($venvBin . '/python')) {
-			return $venvBin . '/python';
+		$runtime = self::pickRuntimeDir(realpath(__DIR__ . '/../..') ?: (__DIR__ . '/../..'));
+		if ($runtime !== null) {
+			return $runtime . '/.venv/bin/python';
 		}
 		return 'python3';
+	}
+
+	/**
+	 * The Python runtime this app runs on: the one SHARED by the Trade Republic
+	 * apps, `apps/tr_common/python` (next to this app; written only by the
+	 * tr_trade deploy), or this app's own `python/` as a way back. A runtime
+	 * counts only if its venv carries the `tr-trade` console script, i.e. the
+	 * tr-trade-api library is installed in it. Same rule as the tr_trade app
+	 * (TradeService::pickRuntimeDir), so both always resolve the same venv.
+	 * @return string|null absolute dir that holds .venv, or null if none is usable
+	 */
+	public static function pickRuntimeDir(string $appDir): ?string {
+		foreach ([\dirname($appDir) . '/tr_common/python', $appDir . '/python'] as $dir) {
+			// realpath on the bin DIR, not on the python entry: that entry is a
+			// symlink to the base interpreter and resolving it drops the venv.
+			$bin = realpath($dir . '/.venv/bin');
+			if ($bin !== false && is_executable($bin . '/tr-trade') && is_executable($bin . '/python')) {
+				return \dirname($bin, 2);
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -391,26 +412,51 @@ class TrService extends BaseOwnCloudService {
 		if ($override !== '') {
 			return $override;
 		}
-		$appCache = realpath(__DIR__ . '/../../python/.playwright');
-		if ($appCache !== false && is_dir($appCache)) {
-			return $appCache;
+		$runtime = self::pickRuntimeDir(realpath(__DIR__ . '/../..') ?: (__DIR__ . '/../..'));
+		if ($runtime !== null) {
+			// tr_common keeps Chromium in .pw-browsers; this app's own runtime used .playwright.
+			foreach (['/.pw-browsers', '/.playwright'] as $sub) {
+				if (is_dir($runtime . $sub)) {
+					return $runtime . $sub;
+				}
+			}
 		}
 		return '/var/cache/tr-playwright';
 	}
 
 	/**
 	 * The dir tr-trade-api uses for this user's profile (cookies, device id,
-	 * session lock). Callers export it as TR_TRADE_HOME. Stage 1 default: the
-	 * per-user `.tr-trade-api` inside this app's own profile dir. Stage 2 (one
-	 * shared session) is config-only: set `trade_republic.tr_trade_home` to the
-	 * tr_trade app's canonical dir.
+	 * session lock). Callers export it as TR_TRADE_HOME.
+	 *
+	 * ONE Trade Republic session for the TR apps: when this user has a profile
+	 * in the tr_trade app for the same phone, that profile is used. One login
+	 * (from either app) then serves both, and both refresh the same cookie jar
+	 * under the library's per-profile lock. A user without the tr_trade app
+	 * keeps a session of their own inside this app's profile dir.
+	 * `trade_republic.tr_trade_home` overrides both (tests, rollback).
 	 */
 	private function trTradeHome(): string {
 		$override = (string) $this->config->getSystemValue('trade_republic.tr_trade_home', '');
 		if ($override !== '') {
 			return $override;
 		}
-		return $this->profileDir() . '/.tr-trade-api';
+		$shared = $this->sharedTrTradeHome();
+		return $shared !== null ? $shared : $this->profileDir() . '/.tr-trade-api';
+	}
+
+	/** The tr_trade app's profile home for this user, if it holds a profile for this app's phone. */
+	private function sharedTrTradeHome(): ?string {
+		$phone = $this->getPhone();
+		if ($phone === '') {
+			return null;
+		}
+		$home = \dirname($this->userDir()) . '/tr_trade/profile/.tr-trade-api';
+		return is_dir($home . '/profiles/' . $phone) ? $home : null;
+	}
+
+	/** HOME for the Python processes: the dir that holds TR_TRADE_HOME (writable, never /var/www). */
+	private function trHome(): string {
+		return \dirname($this->trTradeHome());
 	}
 
 	/**
@@ -480,7 +526,7 @@ class TrService extends BaseOwnCloudService {
 		$cmd = [
 			$python,
 			$script,
-			'--profile-dir', $this->profileDir(),
+			'--profile-dir', $this->trHome(),
 			'--data-dir',    $this->userDir(),
 		];
 		if ($mfaCode !== null) {
@@ -498,7 +544,7 @@ class TrService extends BaseOwnCloudService {
 			'TR_PHONE'    => $this->getPhone(),
 			'TR_PIN'      => $this->getDecryptedPin(),
 			'PATH'        => getenv('PATH') ?: '/usr/local/bin:/usr/bin:/bin',
-			'HOME'        => sys_get_temp_dir(),
+			'HOME'        => $this->trHome(),
 			'LANG'        => 'C.UTF-8',
 			// tr-trade-api: this user's profile dir + read-only (no order writes).
 			'TR_TRADE_HOME' => $this->trTradeHome(),
@@ -614,7 +660,7 @@ class TrService extends BaseOwnCloudService {
 		$this->migrateLegacyProfile();
 		$pingEnv = [
 			'PATH' => getenv('PATH') ?: '/usr/local/bin:/usr/bin:/bin',
-			'HOME' => $this->profileDir(),
+			'HOME' => $this->trHome(),
 			'LANG' => 'C.UTF-8',
 			'TR_TRADE_HOME' => $this->trTradeHome(),
 			'TR_READ_ONLY'  => '1',
@@ -688,7 +734,7 @@ class TrService extends BaseOwnCloudService {
 		// ~/.tr-api/profiles/<phone>/ land inside the per-user profile dir.
 		$env = [
 			'PATH' => getenv('PATH') ?: '/usr/local/bin:/usr/bin:/bin',
-			'HOME' => $this->profileDir(),
+			'HOME' => $this->trHome(),
 			'LANG' => 'C.UTF-8',
 			'TR_TRADE_HOME' => $this->trTradeHome(),
 			'TR_READ_ONLY'  => '1',
@@ -800,6 +846,32 @@ class TrService extends BaseOwnCloudService {
 		return $status;
 	}
 
+	/**
+	 * The last JSON object in a job log. The CLI prints a successful result
+	 * PRETTY-PRINTED (indent=2, many lines) and an error as one line, and the
+	 * log may carry other lines before and after. So: take every line that
+	 * starts an object at column 0, last one first, and decode from there to
+	 * the last closing brace at column 0.
+	 * @return array<string,mixed>|null
+	 */
+	public static function lastJsonObject(string $log): ?array {
+		$lines = preg_split('/\r?\n/', $log) ?: [];
+		$n = count($lines);
+		for ($i = $n - 1; $i >= 0; $i--) {
+			if (($lines[$i][0] ?? '') !== '{') { continue; }
+			for ($j = $n - 1; $j >= $i; $j--) {
+				$end = rtrim($lines[$j]);
+				if ($end === '' || substr($end, -1) !== '}') { continue; }
+				if ($j > $i && $end !== '}') { continue; }
+				$decoded = json_decode(implode("\n", array_slice($lines, $i, $j - $i + 1)), true);
+				if (is_array($decoded)) {
+					return $decoded;
+				}
+			}
+		}
+		return null;
+	}
+
 	/** Parse the finished job's log + rc, persist a terminal status, scan files. */
 	private function reconcileFinishedDocsJob(array $status, string $rcRaw): array {
 		$rc = (int) trim($rcRaw);
@@ -808,18 +880,8 @@ class TrService extends BaseOwnCloudService {
 		// tr-trade-api CLI: the last well-formed JSON object in the log is the
 		// plain result ({out_dir, counts, manifest}) on success, or {error,
 		// error_type, code} on failure (exit != 0). The job log captures
-		// stdout+stderr, so scan from the end either way.
-		$result = null;
-		$lines = preg_split('/\r?\n/', $log) ?: [];
-		for ($i = count($lines) - 1; $i >= 0; $i--) {
-			$cand = trim($lines[$i]);
-			if ($cand === '' || $cand[0] !== '{') { continue; }
-			$decoded = json_decode($cand, true);
-			if (is_array($decoded)) {
-				$result = $decoded;
-				break;
-			}
-		}
+		// stdout+stderr, so it is searched from the end either way.
+		$result = self::lastJsonObject($log);
 
 		$status['finished_at'] = date('c');
 		if ($rc === 0 && is_array($result) && array_key_exists('counts', $result)) {

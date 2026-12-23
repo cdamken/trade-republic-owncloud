@@ -370,11 +370,32 @@ class TrService extends BaseOwnCloudService {
 		if ($override !== '') {
 			return $override;
 		}
-		$venvBin = realpath(__DIR__ . '/../../python/.venv/bin');
-		if ($venvBin !== false && is_executable($venvBin . '/python')) {
-			return $venvBin . '/python';
+		$runtime = self::pickRuntimeDir(realpath(__DIR__ . '/../..') ?: (__DIR__ . '/../..'));
+		if ($runtime !== null) {
+			return $runtime . '/.venv/bin/python';
 		}
 		return 'python3';
+	}
+
+	/**
+	 * The Python runtime this app runs on: the one SHARED by the Trade Republic
+	 * apps, `apps/tr_common/python` (next to this app; written only by the
+	 * tr_trade deploy), or this app's own `python/` as a way back. A runtime
+	 * counts only if its venv carries the `tr-trade` console script, i.e. the
+	 * tr-trade-api library is installed in it. Same rule as the tr_trade app
+	 * (TradeService::pickRuntimeDir), so both always resolve the same venv.
+	 * @return string|null absolute dir that holds .venv, or null if none is usable
+	 */
+	public static function pickRuntimeDir(string $appDir): ?string {
+		foreach ([\dirname($appDir) . '/tr_common/python', $appDir . '/python'] as $dir) {
+			// realpath on the bin DIR, not on the python entry: that entry is a
+			// symlink to the base interpreter and resolving it drops the venv.
+			$bin = realpath($dir . '/.venv/bin');
+			if ($bin !== false && is_executable($bin . '/tr-trade') && is_executable($bin . '/python')) {
+				return \dirname($bin, 2);
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -391,11 +412,94 @@ class TrService extends BaseOwnCloudService {
 		if ($override !== '') {
 			return $override;
 		}
-		$appCache = realpath(__DIR__ . '/../../python/.playwright');
-		if ($appCache !== false && is_dir($appCache)) {
-			return $appCache;
+		$runtime = self::pickRuntimeDir(realpath(__DIR__ . '/../..') ?: (__DIR__ . '/../..'));
+		if ($runtime !== null) {
+			// tr_common keeps Chromium in .pw-browsers; this app's own runtime used .playwright.
+			foreach (['/.pw-browsers', '/.playwright'] as $sub) {
+				if (is_dir($runtime . $sub)) {
+					return $runtime . $sub;
+				}
+			}
 		}
 		return '/var/cache/tr-playwright';
+	}
+
+	/**
+	 * The dir tr-trade-api uses for this user's profile (cookies, device id,
+	 * session lock). Callers export it as TR_TRADE_HOME.
+	 *
+	 * ONE Trade Republic session for the TR apps: when this user has a profile
+	 * in the tr_trade app for the same phone, that profile is used. One login
+	 * (from either app) then serves both, and both refresh the same cookie jar
+	 * under the library's per-profile lock. A user without the tr_trade app
+	 * keeps a session of their own inside this app's profile dir.
+	 * `trade_republic.tr_trade_home` overrides both (tests, rollback).
+	 */
+	private function trTradeHome(): string {
+		$override = (string) $this->config->getSystemValue('trade_republic.tr_trade_home', '');
+		if ($override !== '') {
+			return $override;
+		}
+		$shared = $this->sharedTrTradeHome();
+		return $shared !== null ? $shared : $this->profileDir() . '/.tr-trade-api';
+	}
+
+	/** The tr_trade app's profile home for this user, if it holds a profile for this app's phone. */
+	private function sharedTrTradeHome(): ?string {
+		$phone = $this->getPhone();
+		if ($phone === '') {
+			return null;
+		}
+		$home = \dirname($this->userDir()) . '/tr_trade/profile/.tr-trade-api';
+		return is_dir($home . '/profiles/' . $phone) ? $home : null;
+	}
+
+	/** HOME for the Python processes: the dir that holds TR_TRADE_HOME (writable, never /var/www). */
+	private function trHome(): string {
+		return \dirname($this->trTradeHome());
+	}
+
+	/**
+	 * One-time, non-destructive cookie migration from the old tr-api profile
+	 * (`<profile>/.tr-api`) to the tr-trade-api layout, so users are not forced
+	 * to re-login when the app moves onto tr-trade-api. Identical on-disk layout
+	 * (`active` + `profiles/<phone>/{meta.json,device_id,cookies.txt}`), so a
+	 * verbatim copy. Runs only in stage 1 (TR_TRADE_HOME inside this user's own
+	 * profile dir); no-op in stage 2. Leaves `.tr-api` as a rollback. Deploy
+	 * note: tr_trade's Profile must accept tr-api's meta.json; verify on the
+	 * first live run (worst case: one re-login).
+	 */
+	private function migrateLegacyProfile(): void {
+		$dst = $this->trTradeHome();
+		$profile = $this->profileDir();
+		if (strpos($dst, $profile) !== 0) {
+			return; // stage 2 target lives elsewhere -> never copy
+		}
+		if (is_dir($dst)) {
+			return; // already migrated, or a fresh tr-trade-api session exists
+		}
+		$src = $profile . '/.tr-api';
+		if (!is_dir($src)) {
+			return; // new user -> normal login flow
+		}
+		$this->copyTree($src, $dst);
+	}
+
+	/** Recursive copy, best-effort, preserving file modes. */
+	private function copyTree(string $src, string $dst): void {
+		@mkdir($dst, 0700, true);
+		foreach ((@scandir($src) ?: []) as $item) {
+			if ($item === '.' || $item === '..') { continue; }
+			$sp = $src . '/' . $item;
+			$dp = $dst . '/' . $item;
+			if (is_dir($sp)) {
+				$this->copyTree($sp, $dp);
+			} else {
+				@copy($sp, $dp);
+				$perm = @fileperms($sp);
+				if ($perm !== false) { @chmod($dp, $perm & 0777); }
+			}
+		}
 	}
 
 	/**
@@ -422,7 +526,7 @@ class TrService extends BaseOwnCloudService {
 		$cmd = [
 			$python,
 			$script,
-			'--profile-dir', $this->profileDir(),
+			'--profile-dir', $this->trHome(),
 			'--data-dir',    $this->userDir(),
 		];
 		if ($mfaCode !== null) {
@@ -440,8 +544,11 @@ class TrService extends BaseOwnCloudService {
 			'TR_PHONE'    => $this->getPhone(),
 			'TR_PIN'      => $this->getDecryptedPin(),
 			'PATH'        => getenv('PATH') ?: '/usr/local/bin:/usr/bin:/bin',
-			'HOME'        => sys_get_temp_dir(),
+			'HOME'        => $this->trHome(),
 			'LANG'        => 'C.UTF-8',
+			// tr-trade-api: this user's profile dir + read-only (no order writes).
+			'TR_TRADE_HOME' => $this->trTradeHome(),
+			'TR_READ_ONLY'  => '1',
 		];
 		// Shared Playwright/Chromium cache. The wrapper re-points HOME to a
 		// per-user profile dir, which would otherwise force Playwright to
@@ -451,6 +558,8 @@ class TrService extends BaseOwnCloudService {
 		if ($browsersPath !== '') {
 			$env['PLAYWRIGHT_BROWSERS_PATH'] = $browsersPath;
 		}
+
+		$this->migrateLegacyProfile();
 
 		// One fetch per user at a time. A second "Update Now" while the first
 		// is still running (up to 300s) would double-login and interleave
@@ -548,10 +657,13 @@ class TrService extends BaseOwnCloudService {
 		// hold the flock ONLY around this synchronous pre-auth — the detached
 		// download job below lives for minutes and must not hold it (that would
 		// block every Update Now for the whole download).
+		$this->migrateLegacyProfile();
 		$pingEnv = [
 			'PATH' => getenv('PATH') ?: '/usr/local/bin:/usr/bin:/bin',
-			'HOME' => $this->profileDir(),
+			'HOME' => $this->trHome(),
 			'LANG' => 'C.UTF-8',
+			'TR_TRADE_HOME' => $this->trTradeHome(),
+			'TR_READ_ONLY'  => '1',
 		];
 		// `auth refresh` needs a WAF token, i.e. Playwright/Chromium. Chromium
 		// lives in the app folder (python/.playwright), not in the default
@@ -574,22 +686,24 @@ class TrService extends BaseOwnCloudService {
 		}
 		try {
 			$ping = $this->runProcess(
-				[$python, '-m', 'tr_api.cli', '--json', 'ping', '--phone', $this->getPhone()],
+				[$python, '-m', 'tr_trade.cli', 'ping', '--phone', $this->getPhone()],
 				$pingEnv, 20
 			);
-			$pingEnvelope = json_decode((string) $ping['stdout'], true);
-			$alive = is_array($pingEnvelope)
-			      && !empty($pingEnvelope['ok'])
-			      && !empty($pingEnvelope['data']['alive']);
+			// tr-trade-api CLI: stdout is the plain result ({"phone","alive":bool});
+			// errors go to stderr with exit 1. alive:false is a normal answer.
+			$pingResult = json_decode((string) $ping['stdout'], true);
+			$alive = is_array($pingResult) && !empty($pingResult['alive']);
 			if (!$alive) {
 				$refresh = $this->runProcess(
-					[$python, '-m', 'tr_api.cli', '--json', 'auth', 'refresh', '--phone', $this->getPhone()],
+					[$python, '-m', 'tr_trade.cli', 'refresh', '--phone', $this->getPhone()],
 					$pingEnv, 45
 				);
-				$refreshEnvelope = json_decode((string) $refresh['stdout'], true);
-				$refreshed = is_array($refreshEnvelope)
-				          && !empty($refreshEnvelope['ok'])
-				          && !empty($refreshEnvelope['data']['ok']);
+				// Success: exit 0 + stdout {"status":"refreshed",...}. A failed silent
+				// refresh exits 1 (code session_expired), error on stderr, so stdout
+				// carries no "refreshed" status.
+				$refreshResult = json_decode((string) $refresh['stdout'], true);
+				$refreshed = is_array($refreshResult)
+				          && ($refreshResult['status'] ?? '') === 'refreshed';
 				if (!$refreshed) {
 					return [
 						'state'   => 'auth_required',
@@ -608,8 +722,8 @@ class TrService extends BaseOwnCloudService {
 		$outDir = $this->userDocsDir();
 
 		$cmd = [
-			$python, '-m', 'tr_api.cli', '--json',
-			'docs', 'download',
+			$python, '-m', 'tr_trade.cli',
+			'docs-download',
 			'--out', $outDir,
 			'--phone', $this->getPhone(),
 		];
@@ -620,8 +734,10 @@ class TrService extends BaseOwnCloudService {
 		// ~/.tr-api/profiles/<phone>/ land inside the per-user profile dir.
 		$env = [
 			'PATH' => getenv('PATH') ?: '/usr/local/bin:/usr/bin:/bin',
-			'HOME' => $this->profileDir(),
+			'HOME' => $this->trHome(),
 			'LANG' => 'C.UTF-8',
+			'TR_TRADE_HOME' => $this->trTradeHome(),
+			'TR_READ_ONLY'  => '1',
 		];
 		// The detached job may need a fresh WAF token too (see pre-auth above).
 		if ($browsersPath !== '') {
@@ -730,39 +846,56 @@ class TrService extends BaseOwnCloudService {
 		return $status;
 	}
 
+	/**
+	 * The last JSON object in a job log. The CLI prints a successful result
+	 * PRETTY-PRINTED (indent=2, many lines) and an error as one line, and the
+	 * log may carry other lines before and after. So: take every line that
+	 * starts an object at column 0, last one first, and decode from there to
+	 * the last closing brace at column 0.
+	 * @return array<string,mixed>|null
+	 */
+	public static function lastJsonObject(string $log): ?array {
+		$lines = preg_split('/\r?\n/', $log) ?: [];
+		$n = count($lines);
+		for ($i = $n - 1; $i >= 0; $i--) {
+			if (($lines[$i][0] ?? '') !== '{') { continue; }
+			for ($j = $n - 1; $j >= $i; $j--) {
+				$end = rtrim($lines[$j]);
+				if ($end === '' || substr($end, -1) !== '}') { continue; }
+				if ($j > $i && $end !== '}') { continue; }
+				$decoded = json_decode(implode("\n", array_slice($lines, $i, $j - $i + 1)), true);
+				if (is_array($decoded)) {
+					return $decoded;
+				}
+			}
+		}
+		return null;
+	}
+
 	/** Parse the finished job's log + rc, persist a terminal status, scan files. */
 	private function reconcileFinishedDocsJob(array $status, string $rcRaw): array {
 		$rc = (int) trim($rcRaw);
 		$log = (string) @file_get_contents($this->docsLogPath());
 
-		// The CLI emits a `--json` envelope ({ok, data, ...}) as the last
-		// well-formed JSON object on stdout. Scan from the end for it.
-		$envelope = null;
-		$lines = preg_split('/\r?\n/', $log) ?: [];
-		for ($i = count($lines) - 1; $i >= 0; $i--) {
-			$cand = trim($lines[$i]);
-			if ($cand === '' || $cand[0] !== '{') { continue; }
-			$decoded = json_decode($cand, true);
-			if (is_array($decoded) && array_key_exists('ok', $decoded)) {
-				$envelope = $decoded;
-				break;
-			}
-		}
+		// tr-trade-api CLI: the last well-formed JSON object in the log is the
+		// plain result ({out_dir, counts, manifest}) on success, or {error,
+		// error_type, code} on failure (exit != 0). The job log captures
+		// stdout+stderr, so it is searched from the end either way.
+		$result = self::lastJsonObject($log);
 
 		$status['finished_at'] = date('c');
-		if ($rc === 0 && is_array($envelope) && !empty($envelope['ok'])) {
-			$data = $envelope['data'] ?? [];
+		if ($rc === 0 && is_array($result) && array_key_exists('counts', $result)) {
 			$status['state']  = 'done';
-			$status['counts'] = $data['counts'] ?? new \stdClass();
+			$status['counts'] = $result['counts'] ?? new \stdClass();
 			$status['message'] = '';
 			$this->writeDocsStatus($status);
 			$this->scanDocsFolder(); // surface the new PDFs in the Files app
 			return $status;
 		}
 
-		// Failure — surface the tr-api exit code + message where we have it.
-		$exitCode = is_array($envelope) ? (int) ($envelope['exit_code'] ?? $rc) : $rc;
-		$msg = is_array($envelope) ? (string) ($envelope['message'] ?? '') : '';
+		// Failure: surface the tr-trade-api error message where we have it.
+		$exitCode = $rc;
+		$msg = is_array($result) ? (string) ($result['error'] ?? '') : '';
 		if ($msg === '') {
 			$msg = $this->lastLine($log) ?: ('Download failed (exit ' . $exitCode . ').');
 		}

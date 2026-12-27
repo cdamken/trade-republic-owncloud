@@ -225,7 +225,11 @@ abstract class BaseOwnCloudService {
 			$exitCode, $exitName, $durationMs,
 			$lastErr !== '' ? ' | ' . $lastErr : ''
 		);
-		if ($exitCode === self::EXIT_OK) {
+		// APPROVAL_REQUIRED is the normal v2 push-approval path: the session
+		// expired and the user just has to approve the prompt in the TR app.
+		// It is an expected, user-actionable state, not a failure, so it logs
+		// at info like a clean run (not error).
+		if ($exitCode === self::EXIT_OK || $exitCode === self::EXIT_APPROVAL_REQUIRED) {
 			$this->logInfo($summary);
 		} elseif ($exitCode === self::EXIT_MFA_REQUIRED || $exitCode === self::EXIT_MFA_INVALID) {
 			$this->logWarning($summary);

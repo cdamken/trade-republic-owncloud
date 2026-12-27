@@ -320,7 +320,7 @@ PENDING_LOGIN_TTL_SECONDS = 5 * 60
 # ---------------------------------------------------------------------------
 def _import_tr_api():
     try:
-        from tr_api import (
+        from tr_trade import (
             Profile,
             TrClient,
             account,
@@ -329,21 +329,22 @@ def _import_tr_api():
             profiles,
             transactions as tr_transactions,
         )
-        from tr_api.exceptions import (
+        from tr_trade.exceptions import (
             ApiError,
             MissingSessionCookies,
             ProfileNotFound,
+            SessionBusy,
             SessionExpired,
             TrApiError,
         )
-        from tr_api.auth import InvalidCredentials, LoginError, RateLimited
-        from tr_api import cookies as tr_cookies
+        from tr_trade.auth import InvalidCredentials, LoginError, RateLimited
+        from tr_trade import cookies as tr_cookies
     except ImportError as e:
         sys.stderr.write(
-            f"ERROR: tr-api is not installed in this Python ({sys.executable}).\n"
+            f"ERROR: tr-trade-api is not installed in this Python ({sys.executable}).\n"
             f"  {e}\n"
             f"Install it in the venv pointed at by trade_republic.python_bin:\n"
-            f"  pip install tr-api[browser]\n"
+            f"  pip install tr-trade-api\n"
         )
         sys.exit(30)
     return {
@@ -353,6 +354,7 @@ def _import_tr_api():
         "transactions": tr_transactions,
         "ApiError": ApiError, "MissingSessionCookies": MissingSessionCookies,
         "ProfileNotFound": ProfileNotFound, "SessionExpired": SessionExpired,
+        "SessionBusy": SessionBusy,
         "TrApiError": TrApiError,
         "InvalidCredentials": InvalidCredentials, "LoginError": LoginError,
         "RateLimited": RateLimited,
@@ -407,64 +409,45 @@ def get_authenticated_client(tr, phone: str, pin: str, data_dir: Path,
         approves the push in the TR app (or exit 22 on timeout).
     """
     profiles = tr["profiles"]
-    TrClient = tr["TrClient"]
 
+    # The TR session is SHARED with the tr_trade app (same TR_TRADE_HOME): the
+    # profile normally exists already and `active` is that app's to manage, so
+    # it is only written here when this run had to create the profile.
     try:
         prof = profiles.load(phone)
     except tr["ProfileNotFound"]:
         prof = profiles.create(phone, jurisdiction="DE", name="ownCloud")
-    profiles.set_active(phone)
+        profiles.set_active(phone)
 
-    # Try existing cookies — if a recent login is still good, we're done.
-    try:
-        client = TrClient(prof)
-        try:
-            alive = tr["account"].ping(client)
-        except tr["TrApiError"] as e:
-            sys.stderr.write(f"Network/API error during session ping: {e}\n")
-            sys.exit(20)
-        if alive:
-            return client
-        # Ping failed: the ~5-min REST session (tr_session JWT) is stale. But
-        # the refresh-token chain (tr_refresh, ~24h) may still be good, so try
-        # the silent pytr-style refresh BEFORE asking the user for a fresh push
-        # approval. This is the same trick tr-api's own session_keepalive uses;
-        # calling it on-demand here keeps "Update Now" click-fresh for ~24h per
-        # approval instead of dying every ~5 min. It operates on the per-user
-        # Profile (loads + persists that profile's cookies), so it stays
-        # multi-user safe — no shared session, no daemon.
+    # One silent refresh (no push, no PIN), exactly what tr_trade does before
+    # every operation. It runs under the profile's session lock and saves the
+    # rotated cookies atomically, so both apps always read the same jar. No
+    # separate liveness ping: the old ping hit the same rotating endpoint
+    # WITHOUT saving the jar, which on a shared session would leave stale
+    # cookies on disk for the other app.
+    #   ok                 -> session live for this run.
+    #   status 0           -> TR/network did not answer (or the lock is busy):
+    #                         exit 20, do NOT ask for a push approval.
+    #   401/403 or no jar  -> the ~24h refresh chain is over: approval needed.
+    if prof.cookies_file.is_file():
         try:
             refresh = tr["auth"].refresh_session(prof)
-        except Exception as e:  # network/WAF hiccup → fall through to push login
-            sys.stderr.write(f"Silent session refresh errored: {e}\n")
-            refresh = None
-        if refresh is not None and getattr(refresh, "ok", False):
-            # refresh_session says the cookies rotated, but confirm the session
-            # is actually usable with a re-ping before trusting it: if ping had
-            # failed for some other reason and the refresh endpoint still 200s,
-            # a false-positive here would surface as a mid-download error
-            # instead of the normal "approve the push" prompt.
-            client = TrClient(prof)  # reload with the rotated cookies on disk
-            try:
-                if tr["account"].ping(client):
-                    sys.stderr.write("Session refreshed silently (no approval needed).\n")
-                    return client
-            except tr["TrApiError"] as e:
-                sys.stderr.write(f"Ping after silent refresh errored: {e}\n")
+        except tr["SessionBusy"] as e:
+            sys.stderr.write(f"Trade Republic session is in use by another process: {e}\n")
+            sys.exit(20)
+        except tr["TrApiError"] as e:
+            sys.stderr.write(f"Network/API error during session refresh: {e}\n")
+            sys.exit(20)
+        if getattr(refresh, "ok", False):
+            return prof
+        status = getattr(refresh, "status_code", 0)
+        if not status:
             sys.stderr.write(
-                "Silent refresh reported ok but the session is still not live; "
-                "falling back to push approval.\n"
+                "Session refresh got no answer from Trade Republic "
+                f"({getattr(refresh, 'error', None) or 'no detail'}).\n"
             )
-        elif refresh is not None:
-            # ok=False: log the status code so a 401 (the refresh-token chain
-            # itself expired) is distinguishable in the log from a WAF/network
-            # reject. The .error text is already redacted by the library.
-            sys.stderr.write(
-                "Silent session refresh rejected "
-                f"(status {getattr(refresh, 'status_code', '?')}); approval required.\n"
-            )
-    except tr["MissingSessionCookies"]:
-        pass  # fall through to v2 login
+            sys.exit(20)
+        sys.stderr.write(f"Silent session refresh rejected (status {status}); approval required.\n")
 
     # Fresh login required. TR's 2026 web login is PUSH-APPROVAL (v2): no
     # 4-digit code — the user approves from a prompt in the TR mobile app.
@@ -519,7 +502,7 @@ def _login_v2_or_die(tr, phone: str, pin: str, prof, mfa_code):
 
     tr["cookies"].save_to_file(result.cookies, prof.cookies_file)
     sys.stderr.write("Login approved — session saved.\n")
-    return TrClient(prof)
+    return prof
 
 
 def _trigger_push_and_exit(tr, phone: str, pin: str, data_dir: Path) -> None:
@@ -589,26 +572,28 @@ def _complete_pending_or_die(tr, phone: str, pin: str, data_dir: Path, mfa_code:
 
     tr["cookies"].save_to_file(result.cookies, prof.cookies_file)
     _clear_pending(data_dir)
-    return tr["TrClient"](prof)
+    return prof
 
 
 # ---------------------------------------------------------------------------
 # Portfolio: tr-api snapshot → dashboard portfolio.json schema
 # ---------------------------------------------------------------------------
-def fetch_portfolio(tr, client, data_dir: Path) -> dict[str, Any]:
+def fetch_portfolio(tr, prof, data_dir: Path) -> dict[str, Any]:
     try:
-        snap = tr["portfolio"].snapshot_full(client)
+        snap = tr["portfolio"].snapshot_full(prof)
         # Also pull the by-category view so we can tag each position with
         # the TR bucket it belongs to (stocksAndETFs / cryptos / bonds /
         # privateMarkets / others). This is what TR's mobile "Wealth"
         # screen uses to break down the depot into separate tiles.
-        from tr_api import accounts as tr_accounts
-        pairs = tr_accounts.account_pairs(client)
-        default_pair = pairs.default_pair()
+        from tr_trade import accounts as tr_accounts
+        pairs = tr_accounts.account_pairs(prof).pairs
+        # The first DEFAULT pair, else the first pair at all (what tr-api's
+        # default_pair() did; tr_trade returns plain dataclasses).
+        default_pair = next((p for p in pairs if p.account_type == "DEFAULT"), pairs[0] if pairs else None)
         cat_snap: dict[str, Any] = {}
-        if default_pair is not None:
+        if default_pair is not None and default_pair.securities_account_id:
             cat_snap = tr["portfolio"].compact_portfolio_by_type(
-                client, sec_acc_no=default_pair.securities_account_number
+                prof, sec_acc_no=default_pair.securities_account_id
             )
     except tr["SessionExpired"]:
         sys.stderr.write("Session expired during portfolio fetch.\n")
@@ -822,13 +807,15 @@ async def _paginate_topic_on_ws(ws, topic: str, *, cutoff=None, max_pages: int =
     which is what pytr does and what makes activityLog actually return
     items for this account.
     """
+    from tr_trade.protocol import fetch_one as _tr_fetch_one
+
     items: list = []
     cursor = None
     for _ in range(max_pages):
         payload = {"type": topic}
         if cursor is not None:
             payload["after"] = cursor
-        page = await ws.fetch_one(payload)
+        page = await _tr_fetch_one(ws, payload) or {}
         page_items = page.get("items") or []
         if cutoff is not None:
             for it in page_items:
@@ -852,7 +839,7 @@ async def _paginate_topic_on_ws(ws, topic: str, *, cutoff=None, max_pages: int =
     return items
 
 
-def fetch_transactions(tr, client, data_dir: Path, force_full: bool) -> None:
+def fetch_transactions(tr, prof, data_dir: Path, force_full: bool) -> None:
     """Fetch BOTH timelineTransactions and timelineActivityLog on a SINGLE
     WebSocket connection (the pytr pattern).
 
@@ -862,10 +849,7 @@ def fetch_transactions(tr, client, data_dir: Path, force_full: bool) -> None:
     matching commit in Trade-Republic-Dashboard@3d93be5.
     """
     import asyncio
-    TrWebSocket = tr["protocol"].TrWebSocket if "protocol" in tr else None
-    if TrWebSocket is None:
-        # tr dict was assembled in _import_tr_api(); fall back to direct import
-        from tr_api.protocol import TrWebSocket  # type: ignore
+    from tr_trade.transport import TrWebSocket, load_cookies as _tr_load_cookies
 
     tx_csv = data_dir / "account_transactions.csv"
     last_update_file = data_dir / "last_update.date"
@@ -884,7 +868,7 @@ def fetch_transactions(tr, client, data_dir: Path, force_full: bool) -> None:
         cutoff = None
 
     async def _go():
-        async with TrWebSocket(client.session.cookies) as ws:
+        async with TrWebSocket(_tr_load_cookies(prof)) as ws:
             tx_items = await _paginate_topic_on_ws(ws, "timelineTransactions", cutoff=cutoff)
             print(
                 f"  timelineTransactions: {len(tx_items)} items"
@@ -1147,7 +1131,7 @@ def _sweep_stale_tmp(data_dir: Path, max_age_s: int = 3600) -> None:
 # ---------------------------------------------------------------------------
 # Analytics (computed inline — no separate script call)
 # ---------------------------------------------------------------------------
-def fetch_savings(client, data_dir: Path) -> None:
+def fetch_savings(prof, data_dir: Path) -> None:
     """Fetch the account's savings plans and write savings_plans.json.
 
     Read-only (one WebSocket). Non-fatal: a failure here must not abort the
@@ -1156,12 +1140,12 @@ def fetch_savings(client, data_dir: Path) -> None:
     and adds a small summary (count, per-interval, monthly-normalised total).
     """
     try:
-        from tr_api import savings_plans as sp
+        from tr_trade import savings_plans as sp
     except Exception as e:  # pragma: no cover
-        sys.stderr.write(f"savings: tr_api.savings_plans unavailable: {e}\n")
+        sys.stderr.write(f"savings: tr_trade.savings_plans unavailable: {e}\n")
         return
     try:
-        plans = sp.list_plans(client)
+        plans = sp.list_plans(prof)
     except Exception as e:
         sys.stderr.write(f"savings fetch failed (non-fatal): {type(e).__name__}: {e}\n")
         return
@@ -1188,24 +1172,24 @@ def fetch_savings(client, data_dir: Path) -> None:
     per_exec_total = 0.0
     rows = []
     for p in plans:
-        interval = p.get("interval") or "?"
-        amount = _as_float(p.get("amount"))
-        paused = bool(p.get("paused"))
+        interval = p.interval or "?"
+        amount = _as_float(p.amount)
+        paused = bool(p.paused)
         by_interval[interval] = by_interval.get(interval, 0) + 1
         if not paused:
             monthly_total += amount * per_month.get(interval, 1.0)
             per_exec_total += amount
-        isin = p.get("instrumentId") or ""
+        isin = p.instrument_id or ""
         rows.append({
             "isin": isin,
             "name": names.get(isin, ""),
             "amount": round(amount, 2),
             "interval": interval,
-            "next_execution": p.get("nextExecutionDate"),
-            "previous_execution": p.get("previousExecutionDate"),
+            "next_execution": p.next_execution_date,
+            "previous_execution": p.previous_execution_date,
             "paused": paused,
-            "instrument_type": p.get("instrumentType") or "",
-            "currency": p.get("currency") or "EUR",
+            "instrument_type": p.instrument_type or "",
+            "currency": p.currency or "EUR",
         })
     rows.sort(key=lambda r: (r["next_execution"] or "9999", r["isin"]))
 
@@ -1593,10 +1577,14 @@ def main() -> None:
 
     profile_dir = Path(args.profile_dir).expanduser().resolve()
     data_dir = Path(args.data_dir).expanduser().resolve()
+    # profile_dir may be the tr_trade app's profile (shared TR session): its
+    # mode is that app's business, so it is only set when this run creates it.
+    created_profile_dir = not profile_dir.exists()
     profile_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
     try:
-        os.chmod(profile_dir, 0o700)
+        if created_profile_dir:
+            os.chmod(profile_dir, 0o700)
         os.chmod(data_dir, 0o700)
     except OSError:
         pass
@@ -1605,9 +1593,9 @@ def main() -> None:
     # an hour, so a concurrent live writer's temp is left alone).
     _sweep_stale_tmp(data_dir)
 
-    # Redirect tr-api's storage (~/.tr-api/profiles/<phone>/...) into our
-    # per-user profile dir by re-pointing HOME. tr-api uses Path.home() to
-    # build its profile paths, so this is the simplest cross-version hook.
+    # tr-trade-api finds its profile through TR_TRADE_HOME (set by the app).
+    # HOME is pointed at the dir that holds it so nothing (Playwright, caches)
+    # tries to write under the web server's own home.
     os.environ["HOME"] = str(profile_dir)
 
     phone = (os.environ.get("TR_PHONE") or "").strip()
@@ -1623,11 +1611,11 @@ def main() -> None:
             sys.exit(11)
 
     tr = _import_tr_api()
-    client = get_authenticated_client(tr, phone, pin, data_dir, args.mfa_code,
+    prof = get_authenticated_client(tr, phone, pin, data_dir, args.mfa_code,
                                       approve_login=args.approve_login)
 
     print("Fetching portfolio snapshot...", flush=True)
-    shaped = fetch_portfolio(tr, client, data_dir)
+    shaped = fetch_portfolio(tr, prof, data_dir)
     _atomic_write_text(
         data_dir / "portfolio.json",
         json.dumps(shaped, indent=2, ensure_ascii=False),
@@ -1636,10 +1624,10 @@ def main() -> None:
           f"net value: €{shaped['summary']['total_netvalue']:,.2f}")
 
     print("Fetching transactions...", flush=True)
-    fetch_transactions(tr, client, data_dir, args.full)
+    fetch_transactions(tr, prof, data_dir, args.full)
 
     print("Fetching savings plans...", flush=True)
-    fetch_savings(client, data_dir)
+    fetch_savings(prof, data_dir)
 
     print("Computing analytics...", flush=True)
     compute_analytics(data_dir)

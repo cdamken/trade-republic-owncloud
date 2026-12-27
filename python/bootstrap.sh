@@ -3,7 +3,7 @@
 # bootstrap.sh — build this app's self-contained Python runtime, in place.
 #
 # The app carries everything it needs inside its own folder:
-#   python/lib-src/          vendored source of tr-api (not on PyPI)
+#   python/lib-src/          vendored source of tr-trade-api (not on PyPI)
 #   python/requirements.lock pinned PyPI deps (incl. playwright)
 #   python/.venv/            the runtime (BUILD ARTIFACT — never copied)
 #   python/.playwright/      Chromium for the login WAF challenge
@@ -48,4 +48,4 @@ export PLAYWRIGHT_BROWSERS_PATH="$HERE/.playwright"
 # per-app. Without them the browser binary exists but exits 127 on launch.
 
 echo "▸ smoke test"
-PLAYWRIGHT_BROWSERS_PATH="$HERE/.playwright" .venv/bin/python -c "import tr_api, playwright, requests, websockets; from importlib.metadata import version; print('bootstrap OK — tr_api', getattr(tr_api, '__version__', version('tr-api')), '· playwright', version('playwright'))"
+PLAYWRIGHT_BROWSERS_PATH="$HERE/.playwright" .venv/bin/python check_runtime.py

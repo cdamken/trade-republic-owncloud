@@ -1,5 +1,22 @@
 # CLAUDE.md — Trade-Republic-owncloud
 
+> **Runtime and session changed on 27.12.2026 (v0.1.80, PR 32). The sections below that
+> describe `tr-api`, `/opt/tr-venv`, `deploy.sh --lib` and an own cookie jar are OUT OF DATE.**
+> - Library: `tr-trade-api`. This app does NOT install it. It runs on the runtime shared by the
+>   Trade Republic apps, `/var/www/owncloud/apps/tr_common/python` (`.venv`, `.pw-browsers`),
+>   written only by the tr_trade deploy (`deploy.sh --lib` in trade-republic-trade-owncloud).
+> - Session: ONE Trade Republic login per user, shared with the tr_trade app:
+>   `<datadir>/<uid>/tr_trade/profile/.tr-trade-api` (used when it holds a profile for this
+>   app's phone; otherwise this app's own `profile/.tr-trade-api`). The app's data files stay
+>   in `<datadir>/<uid>/trade_republic/`.
+> - Deploy: `./scripts/deploy.sh --bump patch`. It first runs `python/check_runtime.py` against
+>   the shared runtime on the server and stops if the library lacks anything the wrapper uses.
+> - Do not set `trade_republic.python_bin` / `trade_republic.playwright_browsers_path` again
+>   (removed on 27.12.2026; they pinned the app to its old venv). Way back: set them to
+>   `apps/trade_republic/python/.venv/bin/python` and `apps/trade_republic/python/.playwright`
+>   and redeploy v0.1.79.
+> - Tests: `python3 -m unittest discover -s tests` and `php tests/shared_session_test.php`.
+
 > Context for AI assistants. Humans: see [README.md](README.md) and
 > the docs/ folder.
 
